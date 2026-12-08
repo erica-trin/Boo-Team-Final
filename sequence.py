@@ -2,58 +2,90 @@ import time
 import spidev
 import RPi.GPIO as GPIO
 
-# ==========================================
-# 1. PIN DEFINITIONS (PHYSICAL BOARD PINS)
-# ==========================================
-GPIO.setmode(GPIO.BOARD)
+# ==============================================================================
+# 1. TIMING, SPEED & PORTION TUNING (EDIT THESE NUMBERS TO ADJUST YOUR MACHINE)
+# ==============================================================================
+
+# --- Customer Proximity Sensor (HC-SR04) ---
+PERSON_DETECT_CM = 60.0      # Greet customer when someone is closer than this (cm)
+GREETING_RESET_SEC = 5.0     # Seconds after an order finishes before returning to standby
+
+# --- Water Pump Pour Times (Seconds) ---
+MARS_TEA_SECONDS = 4.0       # How long the Mars tea pump runs
+NEPTUNE_TEA_SECONDS = 4.0    # How long the Neptune tea pump runs
+MAX_SUGAR_SECONDS = 3.0      # Sugar pump time when Sugar potentiometer (CH0) is at 100%
+
+# --- Stepper Motor Speeds (Seconds between steps: HIGHER = SLOWER & MORE TORQUE) ---
+TURNTABLE_STEP_DELAY = 0.015 # Increase to 0.02 - 0.03 if turntable skips or buzzes
+ICE_STEP_DELAY = 0.015       # Increase to 0.02 - 0.03 if ice auger needs more torque
+BOBA_STEP_DELAY = 0.015      # Increase to 0.02 - 0.03 if boba wheel needs more torque
+
+# --- Turntable Rotation Distances (Number of steps between stations) ---
+# (For a 200-step NEMA motor: 50 steps = 90°, 100 steps = 180°, 200 steps = 360°)
+STEPS_TO_ICE_STATION = 50    # Station 1 (Tea/Sugar) -> Station 2 (Ice)
+STEPS_TO_BOBA_STATION = 50   # Station 2 (Ice)       -> Station 3 (Boba)
+STEPS_TO_PICKUP_HOME = 100   # Station 3 (Boba)      -> Home / Pickup
+
+# --- Dispenser Portions ---
+MAX_ICE_STEPS = 400          # Left dispenser (Ice): max steps when Ice pot (CH1) is at 100%
+BOBA_CONSTANT_STEPS = 200    # Right dispenser (Boba): fixed constant steps per drink
+
+# --- Pause Between Stations (Seconds) ---
+STATION_PAUSE = 0.3          # Brief pause after rotating before dispensing
+
+
+# ==============================================================================
+# 2. PIN DEFINITIONS (BCM GPIO NUMBERS)
+# ==============================================================================
+GPIO.setmode(GPIO.BCM)
 GPIO.setwarnings(False)
 
 # Shared DRV8833 Stepper Coil Bus
-AIN1 = 13  # BCM 27
-AIN2 = 15  # BCM 22
-BIN1 = 18  # BCM 24
-BIN2 = 16  # BCM 23
+AIN1 = 27  # Physical Pin 13
+AIN2 = 22  # Physical Pin 15
+BIN1 = 5   # Physical Pin 29
+BIN2 = 6   # Physical Pin 31
 COIL_PINS = [AIN1, AIN2, BIN1, BIN2]
 
 # Individual DRV8833 SLP (Enable) Pins
-SLP_TURNTABLE = 37  # BCM 26
-SLP_ICE = 36        # BCM 16
-SLP_PEARL = 11      # BCM 17
-ALL_SLP_PINS = [SLP_TURNTABLE, SLP_ICE, SLP_PEARL]
+SLP_TURNTABLE = 12  # Physical Pin 32
+SLP_ICE = 16        # Physical Pin 36 (Left dispenser - controlled by pot)
+SLP_BOBA = 26       # Physical Pin 37 (Right dispenser - constant)
+ALL_SLP_PINS = [SLP_TURNTABLE, SLP_ICE, SLP_BOBA]
 
-# Drink Indicator LEDs (Moved to Pins 32 & 33 to avoid stepper conflict)
-LED_MARS = 32     # BCM 12
-LED_NEPTUNE = 33  # BCM 13
+# Drink Indicator LEDs
+LED_MARS = 23       # Physical Pin 16
+LED_NEPTUNE = 24    # Physical Pin 18
 
 # Water Pump MOSFET Gates
-PUMP_MARS = 7     # BCM 4
-PUMP_NEPTUNE = 29 # BCM 5
-PUMP_SUGAR = 31   # BCM 6
+PUMP_MARS = 19      # Physical Pin 35
+PUMP_NEPTUNE = 20   # Physical Pin 38
+PUMP_SUGAR = 21     # Physical Pin 40
 
-# HC-SR04 Ultrasonic Cup Sensor (ECHO moved to Pin 35 to avoid SLP conflict)
-TRIG_PIN = 22     # BCM 25
-ECHO_PIN = 35     # BCM 19
+# HC-SR04 Ultrasonic Proximity Sensor (Swap 25 & 17 if TRIG/ECHO are reversed)
+TRIG_PIN = 25       # Physical Pin 22
+ECHO_PIN = 17       # Physical Pin 11
 
-# Menu Buttons (Wire each button between its pin and GND)
-BTN_MARS = 38     # BCM 20
-BTN_NEPTUNE = 40  # BCM 21
+# MCP3008 ADC Channels (Only 2 Potentiometers Used)
+CH_SUGAR = 0        # Potentiometer 1: Liquid Sugar Pump
+CH_ICE = 1          # Potentiometer 2: Left Dispenser (Ice)
 
-# MCP3008 ADC Channels
-CH_SUGAR = 0
-CH_ICE = 1
-CH_PEARL = 2
 
-# ==========================================
-# 2. HARDWARE INITIALIZATION
-# ==========================================
-for pin in COIL_PINS + ALL_SLP_PINS + [LED_MARS, LED_NEPTUNE, PUMP_MARS, PUMP_NEPTUNE, PUMP_SUGAR, TRIG_PIN]:
+# ==============================================================================
+# 3. HARDWARE INITIALIZATION
+# ==============================================================================
+OUTPUT_PINS = COIL_PINS + ALL_SLP_PINS + [
+    LED_MARS, LED_NEPTUNE,
+    PUMP_MARS, PUMP_NEPTUNE, PUMP_SUGAR,
+    TRIG_PIN
+]
+
+for pin in OUTPUT_PINS:
     GPIO.setup(pin, GPIO.OUT, initial=GPIO.LOW)
 
 GPIO.setup(ECHO_PIN, GPIO.IN)
-GPIO.setup(BTN_MARS, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-GPIO.setup(BTN_NEPTUNE, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 
-# Initialize SPI for MCP3008 Potentiometers
+# Initialize SPI0 for MCP3008 Potentiometers
 spi = spidev.SpiDev()
 spi.open(0, 0)
 spi.max_speed_hz = 1350000
@@ -66,9 +98,9 @@ FULL_STEP_SEQ = [
 ]
 
 
-# ==========================================
-# 3. HELPER FUNCTIONS
-# ==========================================
+# ==============================================================================
+# 4. HELPER FUNCTIONS
+# ==============================================================================
 def read_adc(channel):
     """Reads 10-bit value (0-1023) from MCP3008 channel 0-7."""
     if channel < 0 or channel > 7:
@@ -101,7 +133,22 @@ def measure_distance_cm():
     return round(pulse_duration * 17150, 1)
 
 
-def move_stepper(slp_pin, steps, delay=0.008):
+def wait_for_customer():
+    """Waits until a person walks within PERSON_DETECT_CM, then greets them."""
+    print("\n[Standby] Waiting for an astronaut to approach...")
+    while True:
+        dist = measure_distance_cm()
+        if dist <= PERSON_DETECT_CM:
+            print("\n==============================================")
+            print("  WELCOME TO SPACE TEA!")
+            print("  Please make sure cup is placed on the turntable")
+            print("  and choose your cosmic blend below!")
+            print("==============================================")
+            return
+        time.sleep(0.2)
+
+
+def move_stepper(slp_pin, steps, delay=0.015):
     """
     Wakes ONLY `slp_pin` so the other two shared-bus steppers stay idle,
     moves `steps` (positive = forward, negative = reverse), and sleeps again.
@@ -109,11 +156,9 @@ def move_stepper(slp_pin, steps, delay=0.008):
     if steps == 0:
         return
 
-    # 1. Put all drivers to sleep first
     for pin in ALL_SLP_PINS:
         GPIO.output(pin, GPIO.LOW)
 
-    # 2. Wake target driver
     GPIO.output(slp_pin, GPIO.HIGH)
     time.sleep(0.005)
 
@@ -127,7 +172,6 @@ def move_stepper(slp_pin, steps, delay=0.008):
             GPIO.output(pin, GPIO.HIGH if val else GPIO.LOW)
         time.sleep(delay)
 
-    # 3. De-energize coils and sleep driver
     for pin in COIL_PINS:
         GPIO.output(pin, GPIO.LOW)
     GPIO.output(slp_pin, GPIO.LOW)
@@ -142,89 +186,83 @@ def run_pump(pump_pin, duration_sec):
     GPIO.output(pump_pin, GPIO.LOW)
 
 
-# ==========================================
-# 4. MAIN DRINK ASSEMBLY SEQUENCE
-# ==========================================
+# ==============================================================================
+# 5. MAIN DRINK ASSEMBLY SEQUENCE
+# ==============================================================================
 def make_drink(drink_name):
-    print(f"\n=== Starting {drink_name} Order ===")
+    print(f"\n=== Preparing {drink_name} Tea ===")
 
-    # Light up the selected drink's LED
     if drink_name == "MARS":
         GPIO.output(LED_MARS, GPIO.HIGH)
         GPIO.output(LED_NEPTUNE, GPIO.LOW)
         tea_pump = PUMP_MARS
+        tea_seconds = MARS_TEA_SECONDS
     else:
         GPIO.output(LED_MARS, GPIO.LOW)
         GPIO.output(LED_NEPTUNE, GPIO.HIGH)
         tea_pump = PUMP_NEPTUNE
+        tea_seconds = NEPTUNE_TEA_SECONDS
 
-    # Read custom dial levels from MCP3008 (0 to 1023)
+    # Read the 2 potentiometers (Sugar on CH0, Ice on CH1); Boba stays constant
     raw_sugar = read_adc(CH_SUGAR)
     raw_ice = read_adc(CH_ICE)
-    raw_pearl = read_adc(CH_PEARL)
 
-    sugar_seconds = round((raw_sugar / 1023.0) * 3.0, 2)   # 0 to 3.0 sec
-    ice_steps = int((raw_ice / 1023.0) * 400)              # 0 to 400 steps
-    pearl_steps = int((raw_pearl / 1023.0) * 400)          # 0 to 400 steps
+    sugar_seconds = round((raw_sugar / 1023.0) * MAX_SUGAR_SECONDS, 2)
+    ice_steps = int((raw_ice / 1023.0) * MAX_ICE_STEPS)
+    boba_steps = BOBA_CONSTANT_STEPS
 
-    print(f"Custom Settings -> Sugar: {sugar_seconds}s | Ice: {ice_steps} steps | Pearls: {pearl_steps} steps")
+    print(f"Settings -> Sugar (Pot): {sugar_seconds}s | Ice (Pot): {ice_steps} steps | Boba (Fixed): {boba_steps} steps")
 
-    # Step 1: Wait for cup at Station 1 (within 10 cm)
-    print("Waiting for cup at Station 1...")
-    while measure_distance_cm() > 10.0:
-        time.sleep(0.2)
-    print("Cup detected! Starting assembly...")
-    time.sleep(0.5)
-
-    # Step 2: Dispense Tea Base + Sugar at Station 1
-    print(f"Dispensing {drink_name} tea base...")
-    run_pump(tea_pump, 4.0)
-    print("Dispensing sugar syrup...")
+    # Step 1: Dispense Tea Base + Sugar at Station 1
+    print(f"Dispensing {drink_name} tea ({tea_seconds}s)...")
+    run_pump(tea_pump, tea_seconds)
+    print(f"Dispensing sugar ({sugar_seconds}s)...")
     run_pump(PUMP_SUGAR, sugar_seconds)
 
-    # Step 3: Rotate Turntable to Station 2 (Ice)
+    # Step 2: Rotate Turntable to Left Dispenser (Ice)
     print("Rotating turntable to Ice Station...")
-    move_stepper(SLP_TURNTABLE, 50)  # Adjust step count (e.g. 50 = 90° on 200-step NEMA)
-    time.sleep(0.3)
+    move_stepper(SLP_TURNTABLE, STEPS_TO_ICE_STATION, delay=TURNTABLE_STEP_DELAY)
+    time.sleep(STATION_PAUSE)
 
-    # Step 4: Dispense Ice
+    # Step 3: Dispense Ice (Potentiometer-controlled)
     print("Dispensing ice...")
-    move_stepper(SLP_ICE, ice_steps)
-    time.sleep(0.3)
+    move_stepper(SLP_ICE, ice_steps, delay=ICE_STEP_DELAY)
+    time.sleep(STATION_PAUSE)
 
-    # Step 5: Rotate Turntable to Station 3 (Pearls)
-    print("Rotating turntable to Pearl Station...")
-    move_stepper(SLP_TURNTABLE, 50)
-    time.sleep(0.3)
+    # Step 4: Rotate Turntable to Right Dispenser (Boba)
+    print("Rotating turntable to Boba Station...")
+    move_stepper(SLP_TURNTABLE, STEPS_TO_BOBA_STATION, delay=TURNTABLE_STEP_DELAY)
+    time.sleep(STATION_PAUSE)
 
-    # Step 6: Dispense Pearls
-    print("Dispensing pearls...")
-    move_stepper(SLP_PEARL, pearl_steps)
-    time.sleep(0.3)
+    # Step 5: Dispense Boba (Constant amount)
+    print("Dispensing boba...")
+    move_stepper(SLP_BOBA, boba_steps, delay=BOBA_STEP_DELAY)
+    time.sleep(STATION_PAUSE)
 
-    # Step 7: Rotate Turntable to Pickup / Home
+    # Step 6: Rotate Turntable to Pickup / Home
     print("Rotating turntable to Pickup Station...")
-    move_stepper(SLP_TURNTABLE, 100)  # Completes 360° back to start
+    move_stepper(SLP_TURNTABLE, STEPS_TO_PICKUP_HOME, delay=TURNTABLE_STEP_DELAY)
 
-    # Turn off drink LED
     GPIO.output(LED_MARS, GPIO.LOW)
     GPIO.output(LED_NEPTUNE, GPIO.LOW)
-    print(f"=== {drink_name} Ready! ===\n")
+    print(f"=== {drink_name} Tea Ready for Pickup! ===\n")
 
 
-# ==========================================
-# 5. MAIN MENU LOOP
-# ==========================================
+# ==============================================================================
+# 6. MENU TRIGGER LOOP
+# ==============================================================================
 try:
-    print("Space Tea System Ready! Press Mars (Pin 38) or Neptune (Pin 40) button to order.")
     while True:
-        if GPIO.input(BTN_MARS) == GPIO.LOW:
+        wait_for_customer()
+        choice = input("Select Drink — Type '1' for MARS, '2' for NEPTUNE, or 'q' to quit: ").strip().lower()
+        if choice == "1":
             make_drink("MARS")
-            time.sleep(1.0)
-        elif GPIO.input(BTN_NEPTUNE) == GPIO.LOW:
+            time.sleep(GREETING_RESET_SEC)
+        elif choice == "2":
             make_drink("NEPTUNE")
-            time.sleep(1.0)
-        time.sleep(0.05)
+            time.sleep(GREETING_RESET_SEC)
+        elif choice == "q":
+            break
 
 except KeyboardInterrupt:
     print("\nShutting down Space Tea...")
