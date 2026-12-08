@@ -45,3 +45,5 @@ Shown in complete circuit diagram
 1. **Enable Hardware SPI (for the MCP3008 ADC):**
    ```bash
    sudo raspi-config
+
+Gemini was used to generate test files and the main code sequence, but debugging was done manually in conjunction with gemini.
